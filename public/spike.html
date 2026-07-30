@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HTML-in-Canvas spike</title>
+<style>
+  body { margin: 0; padding: 24px; background: #0A0705; color: #FFB000;
+         font: 14px/1.5 ui-monospace, monospace; }
+  h1 { font-size: 16px; letter-spacing: .2em; text-transform: uppercase; }
+  #results { margin: 0 0 24px; padding: 0; list-style: none; max-width: 90ch; }
+  #results li { padding: 6px 0; border-bottom: 1px solid #2A1F14; }
+  .q { color: #FFD48A; }
+  .pass { color: #33FF66; }
+  .fail { color: #FF5555; }
+  .warn { color: #FFB000; }
+  canvas { background: #0A0705; border: 1px solid #8A5E00; }
+  form { padding: 16px; width: 320px; font: 14px/1.5 ui-monospace, monospace; color: #FFB000; }
+  label { display: block; font-size: 11px; letter-spacing: .2em; text-transform: uppercase; color: #8A5E00; }
+  input { width: 100%; background: transparent; border: 0; border-bottom: 1px solid #8A5E00;
+          color: #FFB000; font: inherit; padding: 6px 2px; outline: none; }
+  input:focus { border-color: #FFB000; }
+  .stage { display: flex; gap: 32px; align-items: flex-start; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+
+<h1>HTML-in-Canvas spike</h1>
+<ul id="results"></ul>
+
+<div class="stage">
+  <canvas id="canvas" width="400" height="200" style="width:400px;height:200px" layoutsubtree>
+    <div id="host">
+      <form id="probe">
+        <label for="name">Callsign</label>
+        <input id="name" value="GHOST-1">
+      </form>
+    </div>
+  </canvas>
+</div>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <filter id="ch-red" color-interpolation-filters="sRGB">
+      <feColorMatrix type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0"/>
+    </filter>
+    <filter id="ch-cyan" color-interpolation-filters="sRGB">
+      <feColorMatrix type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 0"/>
+    </filter>
+  </defs>
+</svg>
+
+<script>
+const out = document.getElementById('results')
+const canvas = document.getElementById('canvas')
+const host = document.getElementById('host')
+const probe = document.getElementById('probe')
+const ctx = canvas.getContext('2d')
+
+function log(question, verdict, detail) {
+  const cls = verdict === 'PASS' ? 'pass' : verdict === 'FAIL' ? 'fail' : 'warn'
+  out.insertAdjacentHTML('beforeend',
+    `<li><span class="q">${question}</span> — <span class="${cls}">${verdict}</span>` +
+    (detail ? `<br>${detail}` : '') + `</li>`)
+}
+
+// --- 0. capability -----------------------------------------------------------
+const supported = !!ctx && 'drawElementImage' in ctx
+log('0. API present', supported ? 'PASS' : 'FAIL',
+  `drawElementImage: ${supported} · requestPaint: ${'requestPaint' in canvas} · dpr: ${devicePixelRatio}<br>${navigator.userAgent}`)
+
+if (!supported) {
+  log('Everything below', 'SKIPPED', 'Enable chrome://flags/#canvas-draw-element and reload.')
+} else {
+  let ran = false
+
+  canvas.onpaint = () => {
+    if (ran) return
+    ran = true
+
+    // --- 1. multiple drawElementImage calls in one paint ---------------------
+    // The whole effect pipeline needs 4-5 passes over the same node. Does every
+    // call hand back a usable transform, or only the first?
+    ctx.reset()
+    const t1 = ctx.drawElementImage(host, 0, 0)
+    const t2 = ctx.drawElementImage(host, 0, 0)
+    const t3 = ctx.drawElementImage(host, 0, 0)
+    const shape = (t) => t ? `${t.a},${t.d},${t.e},${t.f}` : String(t)
+    const allReturned = !!t1 && !!t2 && !!t3
+    const identical = shape(t1) === shape(t2) && shape(t2) === shape(t3)
+    log('1. transform from every call in one paint',
+      allReturned ? 'PASS' : 'FAIL',
+      `call1: ${shape(t1)} · call2: ${shape(t2)} · call3: ${shape(t3)}<br>` +
+      (allReturned
+        ? (identical
+            ? 'All three identical — repeat passes over one node are safe.'
+            : 'All non-null but differing — inspect before trusting any multi-pass order.')
+        : 'Only the first call is usable. INFORMATIONAL for the glass pipeline (one element draw '
+          + 'per frame), but it constrains any future multi-pass effect.'))
+
+    // --- 2. does ctx.filter apply to drawElementImage? ----------------------
+    // Compare pixels of a plain pass vs an SVG-filtered pass. If the filter is
+    // ignored the two are byte-identical and the channel split must move to
+    // three offscreen canvases.
+    const sample = (x, y, w, h) => ctx.getImageData(x, y, w, h).data
+    ctx.reset()
+    ctx.drawElementImage(host, 0, 0)
+    const plain = sample(0, 0, canvas.width, canvas.height)
+    ctx.reset()
+    ctx.filter = 'url(#ch-red)'
+    ctx.drawElementImage(host, 0, 0)
+    ctx.filter = 'none'
+    const filtered = sample(0, 0, canvas.width, canvas.height)
+    let diff = 0
+    for (let i = 0; i < plain.length; i += 4) {
+      if (plain[i + 1] !== filtered[i + 1] || plain[i + 2] !== filtered[i + 2]) diff++
+    }
+    log('2. ctx.filter applies to drawElementImage',
+      diff > 0 ? 'PASS' : 'FAIL',
+      `${diff} px differ in G/B after url(#ch-red).<br>` +
+      'INFORMATIONAL ONLY: the glass pipeline no longer filters the element draw — ' +
+      'it filters its own offscreen glow bitmap instead, so this cannot break the demo.')
+
+    // --- 2b. blur() -------------------------------------------------------
+    ctx.reset()
+    ctx.filter = 'blur(4px)'
+    ctx.drawElementImage(host, 0, 0)
+    ctx.filter = 'none'
+    const blurred = sample(0, 0, canvas.width, canvas.height)
+    let blurDiff = 0
+    for (let i = 0; i < plain.length; i += 4) if (plain[i + 3] !== blurred[i + 3]) blurDiff++
+    log('2b. blur() applies to drawElementImage', blurDiff > 0 ? 'PASS' : 'FAIL',
+      `${blurDiff} px differ in alpha after blur(4px). INFORMATIONAL ONLY: ` +
+      'the glass pipeline blurs an offscreen canvas via drawImage, not the element.')
+
+    // --- 3. direct-child requirement ---------------------------------------
+    // Spec: the element must be a direct child of the <canvas>. Confirm that a
+    // grandchild really does throw, so the wrapper-drawing design is required
+    // and not just cautious.
+    let grandchildResult
+    try {
+      const t = ctx.drawElementImage(probe, 0, 0)
+      grandchildResult = `returned ${t ? 'a transform' : 'null'} (did NOT throw)`
+    } catch (e) {
+      grandchildResult = `threw ${e.name}: ${e.message}`
+    }
+    log('3. grandchild (form inside wrapper) rejected', 'INFO', grandchildResult)
+
+    // --- 4. DPR / coordinate space -----------------------------------------
+    // Are dx/dy and the drawn raster in backing-store device px? Draw the host
+    // and find the rightmost non-transparent column.
+    ctx.reset()
+    ctx.drawElementImage(host, 0, 0)
+    const full = sample(0, 0, canvas.width, canvas.height)
+    let maxX = 0, maxY = 0
+    for (let y = 0; y < canvas.height; y++) {
+      for (let x = 0; x < canvas.width; x++) {
+        if (full[(y * canvas.width + x) * 4 + 3] > 0) { if (x > maxX) maxX = x; if (y > maxY) maxY = y }
+      }
+    }
+    const hostRect = host.getBoundingClientRect()
+    log('4. drawn raster scale', 'INFO',
+      `host CSS box: ${hostRect.width.toFixed(0)}x${hostRect.height.toFixed(0)} · ` +
+      `ink extends to ${maxX}x${maxY} backing px · dpr ${devicePixelRatio}<br>` +
+      `Expect ink ≈ CSS×dpr if the snapshot rasterizes at device scale.`)
+
+    // --- 5. final visual: the actual pipeline ------------------------------
+    const s = 2 * devicePixelRatio
+    ctx.reset()
+    ctx.globalCompositeOperation = 'lighter'
+    ctx.filter = 'url(#ch-red)'
+    ctx.drawElementImage(host, -s, 0)
+    ctx.filter = 'url(#ch-cyan)'
+    ctx.drawElementImage(host, s, 0)
+    ctx.filter = 'none'
+    ctx.globalCompositeOperation = 'source-over'
+    const finalTransform = ctx.drawElementImage(host, 0, 0)
+    ctx.globalAlpha = 0.08
+    ctx.fillStyle = '#2A1F14'
+    for (let y = 0; y < canvas.height; y += 3) ctx.fillRect(0, y, canvas.width, 1)
+    ctx.globalAlpha = 1
+    if (finalTransform) host.style.transform = finalTransform.toString()
+
+    log('5. hit-testing', 'INFO',
+      'Click into the input above and type. Text must appear inside the glow, ' +
+      'and the caret must land where you clicked. If clicks miss, the transform sync is wrong.')
+  }
+
+  canvas.requestPaint()
+}
+</script>
+
+</body>
+</html>
